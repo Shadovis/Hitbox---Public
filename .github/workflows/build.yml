@@ -1,0 +1,201 @@
+name: build-levipack
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: work
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project
+        working-directory: .
+        run: unzip -q hitbox-github-build.zip -d work
+
+      - name: Fetch the preloader that LeviLauncher 1.7.7 was built with
+        run: |
+          set +e
+          URL=https://github.com/LiteLDev/LeviLauncher-Android.git
+          TAG="$(git ls-remote --tags $URL | awk '{print $2}' | sed 's#refs/tags/##' | grep -E '^v?1\.7\.7$' | head -1)"
+          echo "launcher tag: '$TAG'"
+          if [ -n "$TAG" ]; then
+            git clone --depth 1 --branch "$TAG" --no-recurse-submodules $URL llsrc
+            git -C llsrc submodule update --init --recursive --depth 1 app/src/main/cpp/preloader
+          fi
+          if [ -f llsrc/app/src/main/cpp/preloader/include/pl/Config.hpp ]; then
+            mv preloader preloader-023
+            cp -r llsrc/app/src/main/cpp/preloader preloader
+            echo "USING launcher 1.7.7 preloader. Header differences vs 0.2.3:"
+            diff -rq preloader-023/include preloader/include
+            diff -u preloader-023/include/pl/ModMenu.hpp preloader/include/pl/ModMenu.hpp | head -150
+            git -C llsrc submodule status
+          else
+            echo "::warning::could not fetch launcher preloader, falling back to 0.2.3"
+          fi
+          exit 0
+
+      - name: Build libpreloader.so (link stub + headers deps)
+        run: |
+          NDK="$( (ls -d /usr/local/lib/android/sdk/ndk/27.* /usr/local/lib/android/sdk/ndk/26.* 2>/dev/null || true) | sort -V | tail -1)"; echo "Using NDK: $NDK"; [ -d "$NDK" ] || { echo "::error::no NDK 26/27 on runner"; ls /usr/local/lib/android/sdk/ndk; exit 1; }
+          cmake -S preloader -B pre-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build pre-build -j"$(nproc)"
+          find pre-build -name 'libpreloader*.so' | head -1 | xargs -I{} cp {} libpreloader.so
+          ls -la libpreloader.so
+
+      - name: Add plcfg.hpp
+        run: |
+          mkdir -p plui/include
+          cat > plui/include/plcfg.hpp <<'EOF_PLCFG'
+          // plcfg.hpp —— 最小实现：key=value 文本配置（写入即落盘）。
+          #pragma once
+          #include <fstream>
+          #include <map>
+          #include <mutex>
+          #include <string>
+
+          namespace pl::cfg {
+          class Store {
+          public:
+              void open(const std::string &path) {
+                  std::lock_guard<std::mutex> g(mu_);
+                  path_ = path;
+                  map_.clear();
+                  std::ifstream f(path);
+                  std::string line;
+                  while (std::getline(f, line)) {
+                      if (!line.empty() && line.back() == '\r') line.pop_back();
+                      if (line.empty() || line[0] == '#') continue;
+                      const auto p = line.find('=');
+                      if (p == std::string::npos) continue;
+                      map_[line.substr(0, p)] = line.substr(p + 1);
+                  }
+              }
+              std::string get(const std::string &k, const std::string &def = "") const {
+                  std::lock_guard<std::mutex> g(mu_);
+                  auto it = map_.find(k);
+                  return it == map_.end() ? def : it->second;
+              }
+              void set(const std::string &k, const std::string &v) {
+                  std::lock_guard<std::mutex> g(mu_);
+                  map_[k] = v;
+                  save();
+              }
+              bool on(const std::string &k, bool def) const {
+                  std::lock_guard<std::mutex> g(mu_);
+                  auto it = map_.find(k);
+                  if (it == map_.end() || it->second.empty()) return def;
+                  const std::string &v = it->second;
+                  return v == "1" || v == "true" || v == "on" || v == "yes" || v == "True";
+              }
+              template <class F> void forEach(F &&fn) const {
+                  std::map<std::string, std::string> copy;
+                  { std::lock_guard<std::mutex> g(mu_); copy = map_; }
+                  for (const auto &kv : copy) fn(kv.first, kv.second);
+              }
+          private:
+              void save() const {
+                  if (path_.empty()) return;
+                  std::ofstream f(path_, std::ios::trunc);
+                  for (const auto &kv : map_) f << kv.first << '=' << kv.second << '\n';
+              }
+              mutable std::mutex mu_;
+              std::map<std::string, std::string> map_;
+              std::string path_;
+          };
+          } // namespace pl::cfg
+          EOF_PLCFG
+
+      - name: Verify signatures (optional, if libs provided)
+        run: |
+          for lib in libs/*/libminecraftpe.so; do
+            [ -f "$lib" ] && python3 mod/tools/verify_sigs.py "$lib" || true
+          done
+
+      - name: Install NDK r28 (libc++ 19, same as the launcher)
+        run: |
+          SDKM="$(ls /usr/local/lib/android/sdk/cmdline-tools/*/bin/sdkmanager 2>/dev/null | tail -1)"
+          echo "sdkmanager: $SDKM"
+          yes | "$SDKM" --install "ndk;28.2.13676358" || echo "::warning::could not install NDK 28"
+          ls /usr/local/lib/android/sdk/ndk
+
+      - name: Compile mod with every NDK (one levipack each)
+        run: |
+          set -uo pipefail
+          NDKROOT=/usr/local/lib/android/sdk/ndk
+          JSON_INC="$(find pre-build/_deps -type d -path '*nlohmann_json-src/include' | head -1)"
+          MAGIC_INC="$(find pre-build/_deps -type d -path '*magic_enum-src/include' | head -1)"
+          PFR_INC="$(find pre-build/_deps -type d -path '*boost_pfr-src/include' | head -1)"
+          FMT_A="$(find pre-build/_deps -type d -path '*fmt-src/include' | head -1)"
+          mkdir -p out
+          : > out/build-info.txt
+
+          build_one() {
+            CXX="$1"; FMT_INC="$2"
+            rm -rf obj && mkdir -p obj
+            FLAGS=(-std=c++20 -fPIC -Os -fvisibility=hidden -fvisibility-inlines-hidden
+                   -fno-stack-protector -ffunction-sections -fdata-sections
+                   -DFMT_HEADER_ONLY -Wno-unused-parameter
+                   -Ipreloader/include -Ipreloader/src -I"$FMT_INC" -I"$JSON_INC" -I"$MAGIC_INC" -I"$PFR_INC"
+                   -Iplui/include -Imod/src)
+            for s in mod/src/*.cpp; do
+              "$CXX" "${FLAGS[@]}" -c "$s" -o "obj/$(basename "${s%.cpp}").o" || return 1
+            done
+          }
+
+          for d in $( (ls -d $NDKROOT/* 2>/dev/null || true) | sort -rV ); do
+            name="$(basename "$d")"; major="${name%%.*}"
+            TC="$d/toolchains/llvm/prebuilt/linux-x86_64"
+            CXX="$TC/bin/aarch64-linux-android26-clang++"
+            [ -x "$CXX" ] || continue
+            m="$(echo '#include <string>' | "$CXX" -std=c++20 -dM -E -x c++ - 2>/dev/null || true)"
+            ver="$(printf '%s\n' "$m" | awk '/^#define _LIBCPP_VERSION /{print $3}')"
+            alt="no"; printf '%s\n' "$m" | grep -q '_LIBCPP_ABI_ALTERNATE_STRING_LAYOUT' && alt="yes"
+            echo "=== NDK $name  libc++=$ver  alt_string_layout=$alt" | tee -a out/build-info.txt
+
+            ok=0
+            if build_one "$CXX" "$FMT_A"; then ok=1
+            else
+              echo "fmt 11.2.0 failed on NDK $name, retrying with fmt 12.0.0"
+              [ -d fmt12 ] || git clone --depth 1 --branch 12.0.0 https://github.com/fmtlib/fmt.git fmt12
+              build_one "$CXX" "$PWD/fmt12/include" && ok=1
+            fi
+            if [ "$ok" != 1 ]; then echo "NDK $name: COMPILE FAILED" | tee -a out/build-info.txt; continue; fi
+
+            "$CXX" -shared -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--exclude-libs,ALL \
+              obj/*.o libpreloader.so -static-libstdc++ -llog -ldl -lm -o libhitboxtest.so \
+              || { echo "NDK $name: LINK FAILED" | tee -a out/build-info.txt; continue; }
+            "$TC/bin/llvm-strip" --strip-all libhitboxtest.so
+            "$TC/bin/llvm-readelf" --dyn-syms -W libhitboxtest.so | grep PLGetModRegistration >/dev/null \
+              || { echo "NDK $name: missing PLGetModRegistration" | tee -a out/build-info.txt; continue; }
+            { echo "NDK $name NEEDED:"; "$TC/bin/llvm-readelf" -d -W libhitboxtest.so | grep NEEDED; \
+              echo "NDK $name undefined std symbols (imports from libc++_shared):"; \
+              "$TC/bin/llvm-readelf" --dyn-syms -W libhitboxtest.so | grep -c ' UND .*__ndk1' || true; } | tee -a out/build-info.txt
+
+            rm -rf pk && mkdir pk
+            cp libhitboxtest.so mod/manifest.json mod/icon.png pk/
+            python3 - "$major" <<'PY'
+          import json,sys,zipfile
+          major=sys.argv[1]
+          m=json.load(open('pk/manifest.json',encoding='utf-8'))
+          out=f"out/{m['name']}_{m['version']}_ndk{major}.levipack"
+          with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+              z.write('pk/manifest.json','manifest.json'); z.write('pk/'+m['entry'],m['entry']); z.write('pk/icon.png','icon.png')
+          print('built',out)
+          PY
+          done
+          ls -la out
+          ls out/*.levipack >/dev/null 2>&1 || { echo "::error::no variant built"; cat out/build-info.txt; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: levipacks
+          path: |
+            work/out/*.levipack
+            work/out/build-info.txt
